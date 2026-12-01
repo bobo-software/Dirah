@@ -66,13 +66,13 @@ export class MediaUrlService {
   }
 
   /**
-   * A single-use upload link for an upload intent: `/api/uploads/<intentId>.<exp>.<sig>`.
+   * A single-use upload link for an upload intent: `/<path>/<intentId>.<exp>.<sig>`.
    * Signed in its own namespace, so a media link's signature never verifies as an upload.
    */
-  signUpload(intentId: string, ttlSeconds: number): SignedMediaUrl {
+  signUpload(intentId: string, ttlSeconds: number, path = '/api/uploads'): SignedMediaUrl {
     const exp = Math.floor(this.now() / 1000) + Math.max(60, Math.floor(ttlSeconds));
     const token = `${intentId}.${exp}.${this.uploadSignature(intentId, exp)}`;
-    return { url: `${this.origin}/api/uploads/${token}`, expiresAt: new Date(exp * 1000).toISOString() };
+    return { url: `${this.origin}${path}/${token}`, expiresAt: new Date(exp * 1000).toISOString() };
   }
 
   /** The intent id of a valid, unexpired upload token; null otherwise. */

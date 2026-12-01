@@ -1626,6 +1626,350 @@ describe('docs MCP protocol', () => {
     expect((found.data as { key: string }[]).map((row) => row.key)).toEqual(['AGT-1']);
   });
 
+  it('attaches images to ticket descriptions and replies over MCP', async () => {
+    if (!dbReady) return;
+    const email = `tickets-images-mcp-${stamp}@example.com`;
+    const owner = await request(app).post('/api/auth/register').send({ email, password });
+    const jwt = owner.body.data.tokens.accessToken as string;
+    const workspaceId = owner.body.data.workspace.id as string;
+    const tokenRes = await request(app)
+      .post('/api/mcp/tokens')
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ name: 'ticket-images-agent' });
+    const secret = tokenRes.body.data.token.secret as string;
+    const tokenId = tokenRes.body.data.token.id as string;
+    await request(app)
+      .put(`/api/mcp/tokens/${tokenId}/access`)
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ workspaces: [{ workspaceId, canWrite: true }] });
+
+    const call = async (name: string, args: Record<string, unknown>) =>
+      toolResult(
+        await mcpPost(app, secret, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      );
+
+    await call('create_ticket_board', { name: 'Bug reports', key: 'BUG' });
+    await call('create_ticket', { board: 'BUG', title: 'Broken layout' });
+
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from(`shot-${stamp}`),
+    ]);
+    const image = (label: string) => Buffer.concat([png, Buffer.from(`-${label}-${stamp}`)]).toString('base64');
+    const data = image('description');
+
+    const attached = await call('attach_ticket_image', {
+      key: 'BUG-1',
+      filename: 'screenshot.png',
+      data,
+      caption: 'Broken sidebar',
+      target: 'description',
+    });
+    expect(attached.success).toBe(true);
+    const shot = attached.data as { blobId: string; url: string; markdown: string; commentId: string | null };
+    expect(shot.url).toBe(`/api/blobs/${shot.blobId}`);
+    expect(shot.commentId).toBeNull();
+
+    const read = await call('read_ticket', { key: 'BUG-1' });
+    const detail = read.data as {
+      description: string;
+      attachments: { blobId: string; url: string }[];
+      descriptionAttachments: { blobId: string; url: string }[];
+      comments: { id: string; body: string; attachments: { blobId: string; url: string }[] }[];
+      commentCount: number;
+    };
+    expect(detail.description).toContain(shot.markdown);
+    expect(detail.attachments).toEqual([{ blobId: shot.blobId, url: shot.url }]);
+    expect(detail.descriptionAttachments).toEqual([{ blobId: shot.blobId, url: shot.url }]);
+    expect(detail.commentCount).toBe(0);
+
+    const opened = await call('read_image', { url: shot.url });
+    expect(opened.success).toBe(true);
+
+    const replyData = image('reply');
+    const replied = await call('attach_ticket_image', {
+      key: 'BUG-1',
+      filename: 'fixed.png',
+      data: replyData,
+      target: 'new_comment',
+      body: 'Fixed it',
+    });
+    expect(replied.success).toBe(true);
+    const reply = replied.data as { blobId: string; commentId: string; url: string };
+    const withReply = await call('read_ticket', { key: 'BUG-1' });
+    const afterReply = withReply.data as {
+      comments: { id: string; body: string; attachments: { blobId: string; url: string }[] }[];
+      commentCount: number;
+    };
+    expect(afterReply.commentCount).toBe(1);
+    expect(afterReply.comments[0]).toMatchObject({ id: reply.commentId, body: expect.stringContaining('Fixed it') });
+    expect(afterReply.comments[0].attachments).toEqual([{ blobId: reply.blobId, url: reply.url }]);
+
+    const edited = await call('attach_ticket_image', {
+      key: 'BUG-1',
+      filename: 'after.png',
+      data: image('edit'),
+      target: 'comment',
+      commentId: reply.commentId,
+    });
+    expect(edited.success).toBe(true);
+    const afterEdit = await call('read_ticket', { key: 'BUG-1' });
+    const editedComment = (afterEdit.data as { comments: { body: string; attachments: unknown[] }[] }).comments[0];
+    expect(editedComment.body.match(/\/api\/blobs\//g)).toHaveLength(2);
+    expect(editedComment.attachments).toHaveLength(2);
+
+    // Bad inputs fail before the blob is stored.
+    expect(
+      (await call('attach_ticket_image', { key: 'BUG-1', filename: 'bad.png', data: 'not base64!' })).error
+    ).toBe('INVALID_BASE64');
+    expect(
+      (
+        await call('attach_ticket_image', {
+          key: 'BUG-1',
+          filename: 'note.txt',
+          data: Buffer.from(`not an image ${stamp}`).toString('base64'),
+        })
+      ).error
+    ).toBe('UNSUPPORTED_MEDIA_TYPE');
+    expect(
+      (await call('attach_ticket_image', { key: 'BUG-1', filename: 'reply.png', data, target: 'comment' })).error
+    ).toBe('COMMENT_NOT_FOUND');
+
+    // A read-only token can read the ticket but not attach anything.
+    const readOnly = await request(app)
+      .post('/api/mcp/tokens')
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ name: 'ticket-images-reader' });
+    const readOnlySecret = readOnly.body.data.token.secret as string;
+    await request(app)
+      .put(`/api/mcp/tokens/${readOnly.body.data.token.id}/access`)
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ workspaces: [{ workspaceId, canWrite: false }] });
+    const denied = toolResult(
+      await mcpPost(app, readOnlySecret, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'attach_ticket_image', arguments: { key: 'BUG-1', filename: 'x.png', data } },
+      })
+    );
+    expect(denied.error).toBe('MCP_READ_ONLY');
+  });
+
+  it('creates single-use upload links and attaches the PUT image over MCP', async () => {
+    if (!dbReady) return;
+    const email = `tickets-upload-links-${stamp}@example.com`;
+    const owner = await request(app).post('/api/auth/register').send({ email, password });
+    const jwt = owner.body.data.tokens.accessToken as string;
+    const workspaceId = owner.body.data.workspace.id as string;
+    const tokenRes = await request(app)
+      .post('/api/mcp/tokens')
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ name: 'ticket-upload-agent' });
+    const secret = tokenRes.body.data.token.secret as string;
+    await request(app)
+      .put(`/api/mcp/tokens/${tokenRes.body.data.token.id}/access`)
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ workspaces: [{ workspaceId, canWrite: true }] });
+
+    const call = async (name: string, args: Record<string, unknown>) =>
+      toolResult(
+        await mcpPost(app, secret, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      );
+    const png = (label: string) =>
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.from(`upload-${label}-${stamp}`),
+      ]);
+    const upload = async (url: string, body: Buffer) => {
+      const path = new URL(url).pathname;
+      return request(app).put(path).set('Content-Type', 'image/png').send(body);
+    };
+
+    await call('create_ticket_board', { name: 'Proof', key: 'PRF' });
+    await call('create_ticket', { board: 'PRF', title: 'Ship the thing' });
+
+    const created = await call('create_ticket_image_upload', {
+      key: 'PRF-1',
+      filename: 'proof.png',
+      target: 'description',
+      caption: 'It works',
+      byteSize: 100,
+    });
+    expect(created.success).toBe(true);
+    const link = created.data as { key: string; uploadUrl: string; method: string; curl: string; expiresAt: string };
+    expect(link.key).toBe('PRF-1');
+    expect(link.method).toBe('PUT');
+    expect(link.curl).toContain('curl --fail -T');
+    expect(link.uploadUrl).toContain('/api/ticket-uploads/');
+
+    const stored = await upload(link.uploadUrl, png('description'));
+    expect(stored.status).toBe(201);
+    const shot = stored.body.data as { key: string; blobId: string; url: string; markdown: string; commentId: null };
+    expect(shot.key).toBe('PRF-1');
+    expect(shot.url).toBe(`/api/blobs/${shot.blobId}`);
+    expect(shot.commentId).toBeNull();
+
+    const read = await call('read_ticket', { key: 'PRF-1' });
+    const detail = read.data as { description: string; attachments: { blobId: string; url: string }[]; commentCount: number };
+    expect(detail.description).toContain(shot.markdown);
+    expect(detail.attachments).toEqual([{ blobId: shot.blobId, url: shot.url }]);
+    expect(detail.commentCount).toBe(0);
+    expect((await call('read_image', { url: shot.url })).success).toBe(true);
+
+    // The link is spent after one upload.
+    expect((await upload(link.uploadUrl, png('again'))).status).toBe(410);
+
+    const replyCreated = await call('create_ticket_image_upload', {
+      key: 'PRF-1',
+      filename: 'proof-reply.png',
+      target: 'new_comment',
+      body: 'Proof of the fix',
+    });
+    const replyLink = replyCreated.data as { uploadUrl: string };
+    const replyStored = await upload(replyLink.uploadUrl, png('reply'));
+    expect(replyStored.status).toBe(201);
+    const reply = replyStored.body.data as { commentId: string; url: string; blobId: string };
+    const withReply = await call('read_ticket', { key: 'PRF-1' });
+    const comments = (withReply.data as { comments: { id: string; body: string; attachments: unknown[] }[] }).comments;
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toMatchObject({ id: reply.commentId, body: expect.stringContaining('Proof of the fix') });
+    expect(comments[0].attachments).toEqual([{ blobId: reply.blobId, url: reply.url }]);
+
+    // A token that is not part of the link is rejected before any bytes are read.
+    expect((await upload(`${link.uploadUrl}x`, png('bad'))).status).toBe(403);
+
+    // A read-only token cannot create a link at all.
+    const readOnly = await request(app)
+      .post('/api/mcp/tokens')
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ name: 'ticket-upload-reader' });
+    const readOnlySecret = readOnly.body.data.token.secret as string;
+    await request(app)
+      .put(`/api/mcp/tokens/${readOnly.body.data.token.id}/access`)
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ workspaces: [{ workspaceId, canWrite: false }] });
+    const denied = toolResult(
+      await mcpPost(app, readOnlySecret, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'create_ticket_image_upload', arguments: { key: 'PRF-1', filename: 'x.png' } },
+      })
+    );
+    expect(denied.error).toBe('MCP_READ_ONLY');
+
+    // The completion is audited like the MCP tool call.
+    const audited = await pool.query(
+      `select tool from mcp_audit where token_id = $1 and tool = 'create_ticket_image_upload:put'`,
+      [tokenRes.body.data.token.id]
+    );
+    expect(audited.rows.length).toBeGreaterThan(0);
+  });
+
+  it('tracks ticket attachments and blocks deleting a linked file', async () => {
+    if (!dbReady) return;
+    const email = `tickets-blob-links-${stamp}@example.com`;
+    const owner = await request(app).post('/api/auth/register').send({ email, password });
+    const jwt = owner.body.data.tokens.accessToken as string;
+    const workspaceId = owner.body.data.workspace.id as string;
+    const tokenRes = await request(app)
+      .post('/api/mcp/tokens')
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ name: 'ticket-blob-agent' });
+    const secret = tokenRes.body.data.token.secret as string;
+    await request(app)
+      .put(`/api/mcp/tokens/${tokenRes.body.data.token.id}/access`)
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ workspaces: [{ workspaceId, canWrite: true }] });
+    const call = async (name: string, args: Record<string, unknown>) =>
+      toolResult(
+        await mcpPost(app, secret, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      );
+    const png = (label: string) =>
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.from(`blob-${label}-${stamp}`),
+      ]).toString('base64');
+    const removeBlob = (id: string) =>
+      request(app).delete(`/api/blobs/${id}`).set('Authorization', `Bearer ${jwt}`);
+
+    await call('create_ticket_board', { name: 'Blob links', key: 'BLB' });
+    await call('create_ticket', { board: 'BLB', title: 'Lifecycle' });
+
+    // Description attachments are tracked, and the blob cannot be deleted while linked.
+    const attached = await call('attach_ticket_image', {
+      key: 'BLB-1',
+      filename: 'description.png',
+      data: png('description'),
+      target: 'description',
+    });
+    const descriptionShot = attached.data as { blobId: string };
+    expect((await removeBlob(descriptionShot.blobId)).status).toBe(409);
+    const removed = await call('remove_ticket_attachment', {
+      key: 'BLB-1',
+      blobId: descriptionShot.blobId,
+      target: 'description',
+    });
+    expect(removed.success).toBe(true);
+    expect((await removeBlob(descriptionShot.blobId)).status).toBe(200);
+    expect(((await call('read_ticket', { key: 'BLB-1' })).data as { attachments: unknown[] }).attachments).toEqual([]);
+
+    // A reply that is only an image disappears when its image is removed.
+    const reply = await call('attach_ticket_image', {
+      key: 'BLB-1',
+      filename: 'reply.png',
+      data: png('reply'),
+      target: 'new_comment',
+    });
+    const replyShot = reply.data as { blobId: string; commentId: string };
+    expect((await removeBlob(replyShot.blobId)).status).toBe(409);
+    const withoutReply = await call('remove_ticket_attachment', {
+      key: 'BLB-1',
+      blobId: replyShot.blobId,
+      target: 'comment',
+      commentId: replyShot.commentId,
+    });
+    expect(withoutReply.data).toMatchObject({ commentDeleted: true });
+    expect((await removeBlob(replyShot.blobId)).status).toBe(200);
+    expect(((await call('read_ticket', { key: 'BLB-1' })).data as { comments: unknown[] }).comments).toEqual([]);
+
+    // Creating a ticket with an image in its description tracks it too.
+    const createBytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from(`created-${stamp}`),
+    ]);
+    const createdBlob = (
+      await request(app)
+        .post(`/api/workspaces/${workspaceId}/blobs`)
+        .set('Authorization', `Bearer ${jwt}`)
+        .set('Content-Type', 'image/png')
+        .send(createBytes)
+    ).body.data.blob as { id: string; url: string };
+    await call('create_ticket', {
+      board: 'BLB',
+      title: 'Created with an image',
+      description: `![created](${createdBlob.url})`,
+    });
+    expect((await removeBlob(createdBlob.id)).status).toBe(409);
+    await call('update_ticket', { key: 'BLB-2', description: 'No image now' });
+    expect((await removeBlob(createdBlob.id)).status).toBe(200);
+
+    // Editing a description or comment through the normal write paths also detaches its files.
+    const editShot = await call('attach_ticket_image', {
+      key: 'BLB-1',
+      filename: 'edited.png',
+      data: png('edited'),
+      target: 'new_comment',
+      body: 'Before',
+    });
+    const edited = editShot.data as { blobId: string; commentId: string };
+    expect((await removeBlob(edited.blobId)).status).toBe(409);
+    await call('edit_ticket_comment', { key: 'BLB-1', commentId: edited.commentId, body: 'After' });
+    expect((await removeBlob(edited.blobId)).status).toBe(200);
+    expect(((await call('read_ticket', { key: 'BLB-1' })).data as { attachments: unknown[] }).attachments).toEqual([]);
+  });
+
   it('manages boards, statuses, groups, ordering, deletes and comments over MCP', async () => {
     if (!dbReady) return;
     const email = `tickets-admin-mcp-${stamp}@example.com`;

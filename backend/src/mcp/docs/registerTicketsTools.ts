@@ -231,6 +231,103 @@ export function registerTicketsTools(server: PgMcpServerHost, service: TicketsMc
   const position = z.number().int().min(0).optional();
 
   server.registerTool(
+    'attach_ticket_image',
+    {
+      title: 'Attach an image to a ticket',
+      description:
+        'Upload an image (base64 PNG/JPEG/GIF/WebP/HEIC, up to 10 MB) and attach it to a ticket description, a new reply, or an existing reply. Use this for bug screenshots and proof of finished work. Default target is the description. For a new reply, body is optional text shown above the image. Only your own replies can be edited. Returns the blob url and markdown to reference later. Needs editor access.',
+      inputSchema: z.object({
+        ...workspaceFields,
+        key: ticketKey,
+        filename: z.string().min(1).max(200).describe('Image file name, e.g. login-bug.png'),
+        data: z.string().min(1).describe('Image bytes, base64 (a data: URL prefix is allowed)'),
+        caption: z.string().max(200).optional().describe('Alt text; defaults to the filename'),
+        target: z
+          .enum(['description', 'new_comment', 'comment'])
+          .optional()
+          .describe('Where to attach: description (default), a new reply, or an existing reply'),
+        commentId: z.string().uuid().optional().describe('Reply id from read_ticket; required when target is comment'),
+        body: z.string().max(10_000).optional().describe('Text for a new reply, shown above the image'),
+      }),
+    },
+    (async (
+      args: WorkspaceArgs & {
+        key: string;
+        filename: string;
+        data: string;
+        caption?: string;
+        target?: 'description' | 'new_comment' | 'comment';
+        commentId?: string;
+        body?: string;
+      }
+    ) =>
+      run('attach_ticket_image', (seen) => {
+        const { workspaceId: _id, workspace: _ws, ...fields } = args;
+        return service.attachImage(auth().userId, auth().tokenId, { ...scope(args, seen), ...fields });
+      })) as never
+  );
+
+  server.registerTool(
+    'create_ticket_image_upload',
+    {
+      title: 'Create a ticket image upload link',
+      description:
+        'Use this instead of attach_ticket_image for a screenshot or proof image that is too large to send as base64. Returns a single-use https link; PUT the raw image bytes to it (the returned curl command does this), and the image is attached when the upload finishes. The link expires at expiresAt. Choose target description (default), new_comment, or comment; comment needs the reply id from read_ticket, and only your own reply can be edited. Needs editor access.',
+      inputSchema: z.object({
+        ...workspaceFields,
+        key: ticketKey,
+        filename: z.string().min(1).max(200).describe('Image file name with extension, e.g. login-bug.png'),
+        byteSize: z.number().int().min(1).optional().describe('File size, to fail early when it is too large'),
+        caption: z.string().max(200).optional().describe('Alt text; defaults to the filename'),
+        target: z
+          .enum(['description', 'new_comment', 'comment'])
+          .optional()
+          .describe('Where to attach: description (default), a new reply, or an existing reply'),
+        commentId: z.string().uuid().optional().describe('Reply id from read_ticket; required when target is comment'),
+        body: z.string().max(10_000).optional().describe('Text for a new reply, shown above the image'),
+      }),
+    },
+    (async (
+      args: WorkspaceArgs & {
+        key: string;
+        filename: string;
+        byteSize?: number;
+        caption?: string;
+        target?: 'description' | 'new_comment' | 'comment';
+        commentId?: string;
+        body?: string;
+      }
+    ) =>
+      run('create_ticket_image_upload', (seen) => {
+        const { workspaceId: _id, workspace: _ws, ...fields } = args;
+        return service.createImageUpload(auth().userId, auth().tokenId, { ...scope(args, seen), ...fields });
+      })) as never
+  );
+
+  server.registerTool(
+    'remove_ticket_attachment',
+    {
+      title: 'Remove an image from a ticket',
+      description:
+        'Remove every link to an image from a ticket description or one reply. Pass the blobId from read_ticket. The stored file stays in the workspace; it is only detached. If a reply contained nothing but that image, the reply is deleted. Needs editor access; only the author can edit an existing reply.',
+      inputSchema: z.object({
+        ...workspaceFields,
+        key: ticketKey,
+        blobId: z.string().min(1).max(128).describe('Blob id from read_ticket attachments'),
+        target: z.enum(['description', 'comment']).optional().describe('Where to remove it: description (default) or one reply'),
+        commentId: z.string().uuid().optional().describe('Reply id from read_ticket; required when target is comment'),
+      }),
+    },
+    (async (
+      args: WorkspaceArgs & { key: string; blobId: string; target?: 'description' | 'comment'; commentId?: string }
+    ) =>
+      run('remove_ticket_attachment', (seen) => {
+        const { workspaceId: _id, workspace: _ws, ...fields } = args;
+        return service.removeAttachment(auth().userId, auth().tokenId, { ...scope(args, seen), ...fields });
+      })) as never
+  );
+
+  server.registerTool(
     'create_ticket_board',
     {
       title: 'Create ticket board',

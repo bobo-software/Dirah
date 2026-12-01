@@ -267,6 +267,20 @@
       "when": 1756539700000,
       "tag": "0037_mcp_token_workspace_scope",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1764550000000,
+      "tag": "0038_ticket_attachment_intents",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1764550100000,
+      "tag": "0039_ticket_blobs",
+      "breakpoints": true
     }
   ]
 }

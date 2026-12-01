@@ -22,6 +22,7 @@ function ticket(id: string, statusId: string, updatedAt: string, title = id): Ti
     position: 0,
     statusPosition: 0,
     assigneeIds: [],
+    commentCount: 0,
     createdBy: null,
     createdAt: '2026-10-01T00:00:00.000Z',
     updatedAt,

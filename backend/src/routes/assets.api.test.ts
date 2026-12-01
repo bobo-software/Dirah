@@ -270,7 +270,7 @@ describe('media assets API', () => {
       expect(put.body.data.asset).toMatchObject({ path: 'uploads/big/raw.png', tags: ['link'] });
       const again = await request(app).put(link.pathname).set('Content-Type', 'application/octet-stream').send(png);
       expect(again.status).toBe(410);
-      const forged = await request(app).put(link.pathname.replace(/.$/, 'A')).send(png);
+      const forged = await request(app).put(link.pathname.replace(/.$/, (char) => (char === 'A' ? 'B' : 'A'))).send(png);
       expect(forged.status).toBe(403);
     });
 

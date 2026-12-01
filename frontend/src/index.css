@@ -8623,6 +8623,20 @@ label.ticket-menu-row {
   white-space: nowrap;
 }
 
+/* Reply count at the far end of the title cell, just before the status column. */
+.ticket-comment-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin-left: auto;
+  padding: 0.1rem 0.35rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--muted);
+  font: 500 0.72rem/1.4 var(--ui);
+  white-space: nowrap;
+}
+
 .ticket-done-section {
   --type: var(--muted);
   min-width: 0;

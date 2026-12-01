@@ -1,11 +1,21 @@
+import { and, eq, gt, isNull, lt } from 'drizzle-orm';
+
 import { HttpError } from '../utils/HttpError';
-import { attachmentsIn, type BlobAttachment } from '../utils/blobRefs';
+import { attachmentsIn, isValidBlobId, type BlobAttachment } from '../utils/blobRefs';
+import { ticketAttachmentIntents } from '../db/schemas';
+import type { BlobService } from './BlobService';
+import { MAX_BLOB_BYTES } from './BlobService';
+import type { Database } from './AuthService';
 import type { DocsMcpService } from './DocsMcpService';
+import type { MediaUrlService } from './MediaUrlService';
 import {
+  MAX_COMMENT_BODY,
+  MAX_TICKET_DESCRIPTION,
   type PublicTicket,
   type PublicTicketGroup,
   type PublicTicketStatus,
   type TicketBoardView,
+  type TicketDetail,
   type TicketPriority,
   type TicketService,
   type TicketStatusCategory,
@@ -22,14 +32,17 @@ export interface TicketRow {
   assignees: string[];
   dueDate: string | null;
   labels: string[];
+  commentCount: number;
   url: string;
 }
 
 export interface TicketReadResult extends TicketRow {
   board: { key: string; name: string };
   description: string;
-  comments: { id: string; author: string | null; body: string; createdAt: Date }[];
-  /** Images and files linked in the description or comments; open them with read_image. */
+  comments: { id: string; author: string | null; body: string; createdAt: Date; attachments: BlobAttachment[] }[];
+  /** Images and files linked in the description only. */
+  descriptionAttachments: BlobAttachment[];
+  /** Images and files linked anywhere in the ticket (description and comments); open them with read_image. */
   attachments: BlobAttachment[];
   activity: { actor: string | null; type: string; data: Record<string, unknown>; createdAt: Date }[];
   createdAt: Date;
@@ -73,7 +86,108 @@ export interface TicketWriteInput extends Scope {
   labels?: string[];
 }
 
+export type TicketImageTarget = 'description' | 'new_comment' | 'comment';
+
+export interface TicketImageInput extends Scope {
+  key: string;
+  filename: string;
+  /** Image bytes, base64 (a data: URL prefix is allowed). */
+  data: string;
+  caption?: string;
+  target?: TicketImageTarget;
+  /** Reply to append to, when `target` is "comment". */
+  commentId?: string;
+  /** Text for a new reply, above the image, when `target` is "new_comment". */
+  body?: string;
+}
+
+/** Same as TicketImageInput, without the bytes: the agent PUTs them to the returned link. */
+export type TicketImageUploadInput = Omit<TicketImageInput, 'data'> & { byteSize?: number };
+
+export interface TicketImageResult {
+  key: string;
+  blobId: string;
+  url: string;
+  markdown: string;
+  target: TicketImageTarget;
+  commentId: string | null;
+  ticketUrl: string;
+}
+
 const MAX_ACTIVITY = 20;
+/** Inline MCP uploads are smaller than the 12 MB blob limit, since base64 adds a third. */
+const MAX_INLINE_TICKET_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/** A file name safe to use as alt text and a label: no path, no control characters. */
+function cleanFilename(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? '';
+  const clean = base.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200);
+  if (!clean) throw new HttpError('filename is required', 400, 'INVALID_FILENAME');
+  return clean;
+}
+
+/** Markdown alt text can't contain brackets or newlines. */
+function cleanAlt(raw: string): string {
+  const clean = raw
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[[\]]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+  return clean || 'attachment';
+}
+
+/** Puts `markdown` at the end of a description or comment body on its own line. */
+function appendMarkdown(current: string, markdown: string): string {
+  const body = current.trimEnd();
+  return body ? `${body}\n\n${markdown}` : markdown;
+}
+
+/** Removes every image/link to `blobId`, or returns null when the body has none. */
+function withoutBlob(markdown: string, blobId: string): string | null {
+  const escaped = blobId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`!?\\[[^\\]]*\\]\\([^)]*?/api/blobs/${escaped}(?:[?#][^)]*)?\\)`, 'g');
+  if (!pattern.test(markdown)) return null;
+  pattern.lastIndex = 0;
+  return markdown
+    .replace(pattern, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function decodeImage(data: string): Buffer {
+  const b64 = data.replace(/^data:[^;,]+;base64,/, '').replace(/\s+/g, '');
+  if (!b64 || !/^[A-Za-z0-9+/_-]*={0,2}$/.test(b64)) {
+    throw new HttpError('data must be base64', 400, 'INVALID_BASE64');
+  }
+  const body = Buffer.from(b64, 'base64');
+  if (!body.length) throw new HttpError('data is empty', 400, 'EMPTY_BLOB');
+  if (body.length > MAX_INLINE_TICKET_IMAGE_BYTES) {
+    throw new HttpError(
+      `Inline images are limited to ${MAX_INLINE_TICKET_IMAGE_BYTES / (1024 * 1024)} MB`,
+      413,
+      'INLINE_TOO_LARGE'
+    );
+  }
+  return body;
+}
+
+/** Reads a raw request body, refusing it as soon as it exceeds the blob limit. */
+async function readImageBody(source: AsyncIterable<Buffer | Uint8Array | string>): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of source) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > MAX_BLOB_BYTES) {
+      throw new HttpError(`Image is larger than ${MAX_BLOB_BYTES / (1024 * 1024)} MB`, 413, 'BLOB_TOO_LARGE');
+    }
+    chunks.push(buffer);
+  }
+  if (total === 0) throw new HttpError('Empty blob', 400, 'EMPTY_BLOB');
+  return Buffer.concat(chunks, total);
+}
 
 /**
  * MCP face of tickets. Agents refer to boards by key (DIRA), tickets by key
@@ -83,7 +197,10 @@ export class TicketsMcpService {
   constructor(
     private readonly tickets: TicketService,
     private readonly docs: DocsMcpService,
-    private readonly options: { appPublicUrl?: string } = {}
+    private readonly blobs: BlobService,
+    private readonly database: Database,
+    private readonly mediaUrls: MediaUrlService,
+    private readonly options: { appPublicUrl?: string; uploadLinkTtlSeconds?: number } = {}
   ) {}
 
   recordAudit(entry: Parameters<DocsMcpService['recordAudit']>[0]): Promise<void> {
@@ -157,6 +274,7 @@ export class TicketsMcpService {
       assignees: this.memberLabels(members, ticket.assigneeIds),
       dueDate: ticket.dueDate,
       labels: ticket.labels,
+      commentCount: ticket.commentCount,
       board: ticket.boardName,
       url: this.ticketUrl(workspaceId, ticket.boardId, ticket.key),
     }));
@@ -219,6 +337,288 @@ export class TicketsMcpService {
       key: detail.ticket.key,
       comment: { id: comment.id, body: comment.body, createdAt: comment.createdAt },
       url: this.ticketUrl(workspaceId, detail.board.id, detail.ticket.key),
+    };
+  }
+
+  /**
+   * Uploads an image and appends it to the ticket's description, a new reply,
+   * or an existing reply. Ticket attachments are markdown links to workspace
+   * blobs, the same shape the web editor writes.
+   */
+  async attachImage(userId: string, tokenId: string | null, input: TicketImageInput): Promise<TicketImageResult> {
+    const workspaceId = await this.workspace(userId, tokenId, input, true);
+    const detail = await this.tickets.getTicketByKey(userId, workspaceId, input.key);
+    return this.storeAndAttach({
+      userId,
+      workspaceId,
+      detail,
+      filename: input.filename,
+      caption: input.caption,
+      target: input.target ?? 'description',
+      commentId: input.commentId,
+      body: input.body,
+      bytes: decodeImage(input.data),
+    });
+  }
+
+  /**
+   * A single-use link for a screenshot too large to send base64. The intent
+   * records where the image goes; PUTting the bytes to the link attaches it.
+   */
+  async createImageUpload(userId: string, tokenId: string | null, input: TicketImageUploadInput) {
+    const workspaceId = await this.workspace(userId, tokenId, input, true);
+    const detail = await this.tickets.getTicketByKey(userId, workspaceId, input.key);
+    const target = input.target ?? 'description';
+    this.attachmentTarget(userId, detail, target, input.commentId);
+    if (input.byteSize !== undefined && input.byteSize > MAX_BLOB_BYTES) {
+      throw new HttpError(`Image is larger than ${MAX_BLOB_BYTES / (1024 * 1024)} MB`, 413, 'BLOB_TOO_LARGE');
+    }
+    const filename = cleanFilename(input.filename);
+    const ttl = this.options.uploadLinkTtlSeconds ?? 900;
+    const [intent] = await this.database
+      .insert(ticketAttachmentIntents)
+      .values({
+        userId,
+        tokenId,
+        workspaceId,
+        ticketId: detail.ticket.id,
+        target,
+        commentId: target === 'comment' ? (input.commentId ?? null) : null,
+        filename,
+        caption: input.caption === undefined ? null : cleanAlt(input.caption),
+        body: input.body?.trim() || null,
+        expiresAt: new Date(Date.now() + ttl * 1000),
+      })
+      .returning({ id: ticketAttachmentIntents.id });
+    const link = this.mediaUrls.signUpload(intent.id, ttl, '/api/ticket-uploads');
+    const quoted = filename.replace(/'/g, `'\\''`);
+    return {
+      key: detail.ticket.key,
+      uploadUrl: link.url,
+      method: 'PUT' as const,
+      expiresAt: link.expiresAt,
+      maxBytes: MAX_BLOB_BYTES,
+      singleUse: true,
+      curl: `curl --fail -T '${quoted}' '${link.url}'`,
+      note: 'Send the raw image bytes as the request body. The link works once; the image is attached when the upload finishes.',
+    };
+  }
+
+  /** Completes a createImageUpload link: stores the bytes, then attaches them. */
+  async completeImageUpload(
+    token: string,
+    source: AsyncIterable<Buffer | Uint8Array | string>
+  ): Promise<TicketImageResult> {
+    const auth = { userId: '', tokenId: null as string | null, workspaceId: null as string | null };
+    try {
+      const intentId = this.mediaUrls.verifyUpload(token);
+      if (!intentId) throw new HttpError('This upload link is invalid or has expired', 403, 'UPLOAD_LINK_INVALID');
+      const intent = await this.claimImageUpload(intentId);
+      if (!intent) {
+        throw new HttpError('This upload link was already used or has expired; ask for a new one', 410, 'UPLOAD_LINK_USED');
+      }
+      auth.userId = intent.userId;
+      auth.tokenId = intent.tokenId;
+      auth.workspaceId = intent.workspaceId;
+      await this.docs.requireWorkspaceAccess(intent.userId, intent.tokenId, intent.workspaceId, true);
+      const detail = await this.tickets.getTicket(intent.userId, intent.ticketId);
+      if (detail.board.workspaceId !== intent.workspaceId) {
+        throw new HttpError('Ticket not found', 404, 'TICKET_NOT_FOUND');
+      }
+      const bytes = await readImageBody(source);
+      const result = await this.storeAndAttach({
+        userId: intent.userId,
+        workspaceId: intent.workspaceId,
+        detail,
+        filename: intent.filename,
+        caption: intent.caption ?? undefined,
+        target: intent.target as TicketImageTarget,
+        commentId: intent.commentId ?? undefined,
+        body: intent.body ?? undefined,
+        bytes,
+      });
+      await this.database
+        .update(ticketAttachmentIntents)
+        .set({ blobId: result.blobId, resultCommentId: result.commentId })
+        .where(eq(ticketAttachmentIntents.id, intent.id));
+      void this.recordAudit({
+        userId: intent.userId,
+        tokenId: intent.tokenId,
+        workspaceId: intent.workspaceId,
+        tool: 'create_ticket_image_upload:put',
+        outcome: 'ok',
+      });
+      return result;
+    } catch (error) {
+      if (auth.userId) {
+        void this.recordAudit({
+          userId: auth.userId,
+          tokenId: auth.tokenId,
+          workspaceId: auth.workspaceId,
+          tool: 'create_ticket_image_upload:put',
+          outcome: (error as HttpError).code ?? 'error',
+        });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Removes every link to `blobId` from the ticket description or one reply.
+   * The stored file stays in the workspace; it is just no longer attached.
+   */
+  async removeAttachment(
+    userId: string,
+    tokenId: string | null,
+    input: Scope & { key: string; blobId: string; target?: 'description' | 'comment'; commentId?: string }
+  ) {
+    const workspaceId = await this.workspace(userId, tokenId, input, true);
+    const detail = await this.tickets.getTicketByKey(userId, workspaceId, input.key);
+    if (!isValidBlobId(input.blobId)) {
+      throw new HttpError('blobId must be the id from read_ticket', 400, 'INVALID_BLOB_REF');
+    }
+    const target = input.target ?? 'description';
+
+    if (target === 'comment') {
+      const existing = input.commentId
+        ? detail.comments.find((comment) => comment.id === input.commentId)
+        : undefined;
+      if (!existing) {
+        throw new HttpError(`Comment ${input.commentId ?? ''} is not on ${detail.ticket.key}`, 404, 'COMMENT_NOT_FOUND');
+      }
+      if (existing.authorId !== userId) {
+        throw new HttpError('Only the author can edit this comment', 403, 'FORBIDDEN');
+      }
+      const body = withoutBlob(existing.body, input.blobId);
+      if (body === null) {
+        throw new HttpError(`That file is not in comment ${existing.id}`, 404, 'ATTACHMENT_NOT_FOUND');
+      }
+      let commentDeleted = false;
+      if (body) {
+        await this.tickets.patchComment(userId, existing.id, body);
+      } else {
+        await this.tickets.removeComment(userId, existing.id);
+        commentDeleted = true;
+      }
+      return {
+        key: detail.ticket.key,
+        blobId: input.blobId,
+        target,
+        commentId: existing.id,
+        commentDeleted,
+        ticketUrl: this.ticketUrl(workspaceId, detail.board.id, detail.ticket.key),
+      };
+    }
+
+    const body = withoutBlob(detail.ticket.description, input.blobId);
+    if (body === null) {
+      throw new HttpError(`That file is not in ${detail.ticket.key}`, 404, 'ATTACHMENT_NOT_FOUND');
+    }
+    await this.tickets.patchTicket(userId, detail.ticket.id, { description: body });
+    return {
+      key: detail.ticket.key,
+      blobId: input.blobId,
+      target,
+      commentId: null,
+      commentDeleted: false,
+      ticketUrl: this.ticketUrl(workspaceId, detail.board.id, detail.ticket.key),
+    };
+  }
+
+  /** Deletes spent and expired ticket upload links. */
+  async purgeImageUploads(): Promise<number> {    const removed = await this.database
+      .delete(ticketAttachmentIntents)
+      .where(lt(ticketAttachmentIntents.expiresAt, new Date(Date.now() - 3600_000)))
+      .returning({ id: ticketAttachmentIntents.id });
+    return removed.length;
+  }
+
+  private async claimImageUpload(intentId: string) {
+    const [row] = await this.database
+      .update(ticketAttachmentIntents)
+      .set({ usedAt: new Date() })
+      .where(
+        and(
+          eq(ticketAttachmentIntents.id, intentId),
+          isNull(ticketAttachmentIntents.usedAt),
+          gt(ticketAttachmentIntents.expiresAt, new Date())
+        )
+      )
+      .returning();
+    return row ?? null;
+  }
+
+  /** Checks where the image goes and who may edit it, before storing bytes. */
+  private attachmentTarget(
+    userId: string,
+    detail: TicketDetail,
+    target: TicketImageTarget,
+    commentId?: string
+  ) {
+    if (target === 'description') return undefined;
+    if (target === 'new_comment') return undefined;
+    if (target !== 'comment') throw new HttpError(`Unknown attachment target "${target}"`, 400, 'INVALID_TARGET');
+    const existing = commentId ? detail.comments.find((comment) => comment.id === commentId) : undefined;
+    if (!existing) {
+      throw new HttpError(`Comment ${commentId ?? ''} is not on ${detail.ticket.key}`, 404, 'COMMENT_NOT_FOUND');
+    }
+    if (existing.authorId !== userId) {
+      throw new HttpError('Only the author can edit this comment', 403, 'FORBIDDEN');
+    }
+    return existing;
+  }
+
+  /** Shared by the inline and upload-link paths: store the image, then append it. */
+  private async storeAndAttach(input: {
+    userId: string;
+    workspaceId: string;
+    detail: TicketDetail;
+    filename: string;
+    caption?: string;
+    target: TicketImageTarget;
+    commentId?: string;
+    body?: string;
+    bytes: Buffer;
+  }): Promise<TicketImageResult> {
+    const { userId, workspaceId, detail, target } = input;
+    const existing = this.attachmentTarget(userId, detail, target, input.commentId);
+    const filename = cleanFilename(input.filename);
+    const alt = cleanAlt(input.caption ?? filename);
+    // The final blob id is a 36-character UUID, so this is the exact length to come.
+    const preview = `![${alt}](/api/blobs/${'0'.repeat(36)})`;
+    const previewText = input.body?.trim() ? `${input.body.trim()}\n\n${preview}` : preview;
+    if (target === 'description') {
+      if (appendMarkdown(detail.ticket.description, preview).length > MAX_TICKET_DESCRIPTION) {
+        throw new HttpError('The ticket description would be too long for another image', 400, 'DESCRIPTION_TOO_LONG');
+      }
+    } else if ((target === 'new_comment' ? previewText : appendMarkdown(existing!.body, preview)).length > MAX_COMMENT_BODY) {
+      throw new HttpError('The reply would be too long for another image', 400, 'COMMENT_TOO_LONG');
+    }
+
+    const blob = await this.blobs.uploadTicketImage(userId, workspaceId, input.bytes);
+    const url = `/api/blobs/${blob.id}`;
+    const markdown = `![${alt}](${url})`;
+    let commentId: string | null = null;
+    if (target === 'description') {
+      await this.tickets.patchTicket(userId, detail.ticket.id, {
+        description: appendMarkdown(detail.ticket.description, markdown),
+      });
+    } else if (target === 'new_comment') {
+      const text = input.body?.trim() ? `${input.body.trim()}\n\n${markdown}` : markdown;
+      const comment = await this.tickets.addComment(userId, detail.ticket.id, text);
+      commentId = comment.id;
+    } else {
+      const comment = await this.tickets.patchComment(userId, existing!.id, appendMarkdown(existing!.body, markdown));
+      commentId = comment.id;
+    }
+    return {
+      key: detail.ticket.key,
+      blobId: blob.id,
+      url,
+      markdown,
+      target,
+      commentId,
+      ticketUrl: this.ticketUrl(workspaceId, detail.board.id, detail.ticket.key),
     };
   }
 
@@ -432,7 +832,9 @@ export class TicketsMcpService {
         author: comment.authorName,
         body: comment.body,
         createdAt: comment.createdAt,
+        attachments: attachmentsIn(comment.body),
       })),
+      descriptionAttachments: attachmentsIn(detail.ticket.description),
       attachments: attachmentsIn(detail.ticket.description, ...detail.comments.map((comment) => comment.body)),
       activity: detail.activity.slice(-MAX_ACTIVITY).map((entry) => ({
         actor: entry.actorName,
@@ -508,6 +910,7 @@ export class TicketsMcpService {
       assignees: this.memberLabels(members, ticket.assigneeIds),
       dueDate: ticket.dueDate,
       labels: ticket.labels,
+      commentCount: ticket.commentCount,
       url: this.ticketUrl(workspaceId, ticket.boardId, ticket.key),
     };
   }

@@ -2,6 +2,7 @@ import { and, asc, desc, eq, ilike, inArray, isNull, max, ne, or, sql, type SQL 
 import {
   ticketActivity,
   ticketAssignees,
+  ticketBlobs,
   ticketBoards,
   ticketComments,
   ticketGroups,
@@ -10,12 +11,14 @@ import {
   users,
   workspaceMembers,
   workspaces,
+  blobs,
 } from '../db/schemas';
 import { canAdminMembers } from '../authz/roles';
 import { env } from '../config/env';
 import { sendTicketEmail } from '../mail/inviteMailer';
 import type { TicketEmailKind } from '../mail/templates/ticketEmail';
 import { HttpError } from '../utils/HttpError';
+import { blobIdsInMarkdown } from '../utils/blobRefs';
 import { normalizeDocsSearchQuery } from '../utils/slugify';
 import { type AuthService, type Database, type PublicWorkspace } from './AuthService';
 
@@ -101,6 +104,8 @@ export interface PublicTicket {
   position: number;
   statusPosition: number;
   assigneeIds: string[];
+  /** Live replies on the ticket. */
+  commentCount: number;
   createdBy: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -374,10 +379,16 @@ export class TicketService {
 
   async removeBoard(userId: string, boardId: string): Promise<void> {
     await this.requireBoard(userId, boardId, true);
-    await this.database
-      .update(ticketBoards)
-      .set({ deletedAt: new Date(), updatedAt: new Date() })
-      .where(eq(ticketBoards.id, boardId));
+    await this.database.transaction(async (tx) => {
+      await tx
+        .update(ticketBoards)
+        .set({ deletedAt: new Date(), updatedAt: new Date() })
+        .where(eq(ticketBoards.id, boardId));
+      const rows = await tx.select({ id: tickets.id }).from(tickets).where(eq(tickets.boardId, boardId));
+      if (rows.length > 0) {
+        await tx.delete(ticketBlobs).where(inArray(ticketBlobs.ticketId, rows.map((row) => row.id)));
+      }
+    });
   }
 
   // ---------- statuses ----------
@@ -593,6 +604,10 @@ export class TicketService {
         await tx.insert(ticketAssignees).values(assigneeIds.map((assignee) => ({ ticketId: row.id, userId: assignee })));
       }
       await tx.insert(ticketActivity).values({ ticketId: row.id, actorId: userId, type: 'created', data: {} });
+      await this.syncBlobs(
+        { ticketId: row.id, commentId: null, workspaceId: board.workspaceId, markdown: description },
+        tx
+      );
       return row.id;
     });
     await this.notify('assigned', userId, id, board, assigneeIds);
@@ -693,6 +708,17 @@ export class TicketService {
         if (assigneeDelta.added.length > 0) {
           await tx.insert(ticketAssignees).values(assigneeDelta.added.map((id) => ({ ticketId, userId: id })));
         }
+      }
+      if (input.description !== undefined) {
+        await this.syncBlobs(
+          {
+            ticketId,
+            commentId: null,
+            workspaceId: board.workspaceId,
+            markdown: changes.description ?? ticket.description,
+          },
+          tx
+        );
       }
       if (activity.length > 0) {
         await tx.insert(ticketActivity).values(activity.map((entry) => ({ ...entry, ticketId, actorId: userId })));
@@ -804,10 +830,13 @@ export class TicketService {
 
   async removeTicket(userId: string, ticketId: string): Promise<void> {
     await this.requireTicket(userId, ticketId, true);
-    await this.database
-      .update(tickets)
-      .set({ deletedAt: new Date(), updatedAt: new Date() })
-      .where(eq(tickets.id, ticketId));
+    await this.database.transaction(async (tx) => {
+      await tx
+        .update(tickets)
+        .set({ deletedAt: new Date(), updatedAt: new Date() })
+        .where(eq(tickets.id, ticketId));
+      await tx.delete(ticketBlobs).where(eq(ticketBlobs.ticketId, ticketId));
+    });
   }
 
   async search(userId: string, workspaceId: string, filter: TicketSearchFilter): Promise<TicketSearchResult[]> {
@@ -853,8 +882,9 @@ export class TicketService {
       .orderBy(sql`${tickets.dueDate} asc nulls last`, desc(tickets.updatedAt))
       .limit(Math.min(filter.limit ?? MAX_SEARCH_RESULTS, MAX_SEARCH_RESULTS));
     const assignees = await this.assigneesFor(rows.map((row) => row.ticket.id));
+    const commentCounts = await this.commentCountsFor(rows.map((row) => row.ticket.id));
     return rows.map((row) => ({
-      ...this.toTicket(row.ticket, row.board.key, assignees.get(row.ticket.id)),
+      ...this.toTicket(row.ticket, row.board.key, assignees.get(row.ticket.id), commentCounts.get(row.ticket.id) ?? 0),
       boardName: row.board.name,
       statusName: row.statusName,
       statusColor: row.statusColor,
@@ -873,11 +903,18 @@ export class TicketService {
   async addComment(userId: string, ticketId: string, body: string): Promise<PublicTicketComment> {
     const { ticket, board } = await this.requireTicket(userId, ticketId, true);
     const text = this.cleanCommentBody(body);
-    const [row] = await this.database
-      .insert(ticketComments)
-      .values({ ticketId: ticket.id, authorId: userId, body: text })
-      .returning({ id: ticketComments.id });
-    await this.database.update(tickets).set({ updatedAt: new Date() }).where(eq(tickets.id, ticket.id));
+    const row = await this.database.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(ticketComments)
+        .values({ ticketId: ticket.id, authorId: userId, body: text })
+        .returning({ id: ticketComments.id });
+      await tx.update(tickets).set({ updatedAt: new Date() }).where(eq(tickets.id, ticket.id));
+      await this.syncBlobs(
+        { ticketId: ticket.id, commentId: created.id, workspaceId: board.workspaceId, markdown: text },
+        tx
+      );
+      return created;
+    });
     const assignees = (await this.assigneesFor([ticket.id])).get(ticket.id) ?? [];
     const watchers = ticket.createdBy ? [...assignees, ticket.createdBy] : assignees;
     await this.notify('comment', userId, ticket.id, board, watchers, { comment: text });
@@ -889,10 +926,17 @@ export class TicketService {
     if (comment.authorId !== userId) {
       throw new HttpError('Only the author can edit this comment', 403, 'FORBIDDEN');
     }
-    await this.database
-      .update(ticketComments)
-      .set({ body: this.cleanCommentBody(body), updatedAt: new Date() })
-      .where(eq(ticketComments.id, commentId));
+    const text = this.cleanCommentBody(body);
+    await this.database.transaction(async (tx) => {
+      await tx
+        .update(ticketComments)
+        .set({ body: text, updatedAt: new Date() })
+        .where(eq(ticketComments.id, commentId));
+      await this.syncBlobs(
+        { ticketId: comment.ticketId, commentId, workspaceId: comment.workspace.id, markdown: text },
+        tx
+      );
+    });
     return this.commentById(commentId, userId, comment.workspace);
   }
 
@@ -901,10 +945,13 @@ export class TicketService {
     if (comment.authorId !== userId && !canAdminMembers(comment.workspace.role)) {
       throw new HttpError('Only the author or a workspace owner or admin can delete this comment', 403, 'FORBIDDEN');
     }
-    await this.database
-      .update(ticketComments)
-      .set({ deletedAt: new Date(), updatedAt: new Date() })
-      .where(eq(ticketComments.id, commentId));
+    await this.database.transaction(async (tx) => {
+      await tx
+        .update(ticketComments)
+        .set({ deletedAt: new Date(), updatedAt: new Date() })
+        .where(eq(ticketComments.id, commentId));
+      await tx.delete(ticketBlobs).where(eq(ticketBlobs.commentId, commentId));
+    });
   }
 
   async listActivity(userId: string, ticketId: string): Promise<PublicTicketActivity[]> {
@@ -975,7 +1022,7 @@ export class TicketService {
       this.boardCounts([board.id]),
     ]);
     return {
-      ticket: this.toTicket(ticket, board.key, assignees.get(ticket.id)),
+      ticket: this.toTicket(ticket, board.key, assignees.get(ticket.id), comments.length),
       board: this.toBoard(board, counts.get(board.id)),
       status: this.toStatus(status),
       group: this.toGroup(group),
@@ -996,6 +1043,7 @@ export class TicketService {
         .orderBy(asc(tickets.position), asc(tickets.number)),
     ]);
     const assignees = await this.assigneesFor(rows.map((row) => row.id));
+    const commentCounts = await this.commentCountsFor(rows.map((row) => row.id));
     const doneIds = new Set(statuses.filter((status) => status.category === 'done').map((status) => status.id));
     const current = fresh ?? board;
     return {
@@ -1005,14 +1053,15 @@ export class TicketService {
       }),
       statuses: statuses.map((row) => this.toStatus(row)),
       groups: groups.map((row) => this.toGroup(row)),
-      tickets: rows.map((row) => this.toTicket(row, current.key, assignees.get(row.id))),
+      tickets: rows.map((row) => this.toTicket(row, current.key, assignees.get(row.id), commentCounts.get(row.id) ?? 0)),
     };
   }
 
   private async publicTicket(ticketId: string, board: BoardRow): Promise<PublicTicket> {
     const [row] = await this.database.select().from(tickets).where(eq(tickets.id, ticketId)).limit(1);
     const assignees = await this.assigneesFor([ticketId]);
-    return this.toTicket(row, board.key, assignees.get(ticketId));
+    const commentCounts = await this.commentCountsFor([ticketId]);
+    return this.toTicket(row, board.key, assignees.get(ticketId), commentCounts.get(ticketId) ?? 0);
   }
 
   /**
@@ -1253,6 +1302,43 @@ export class TicketService {
     return map;
   }
 
+  private async commentCountsFor(ticketIds: string[]): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (ticketIds.length === 0) return counts;
+    const rows = await this.database
+      .select({ ticketId: ticketComments.ticketId, value: sql<number>`count(*)`.mapWith(Number) })
+      .from(ticketComments)
+      .where(and(inArray(ticketComments.ticketId, ticketIds), isNull(ticketComments.deletedAt)))
+      .groupBy(ticketComments.ticketId);
+    for (const row of rows) counts.set(row.ticketId, row.value);
+    return counts;
+  }
+
+  /**
+   * Replaces the stored blob links for a description (`commentId` null) or one
+   * comment. Only blobs in the ticket's workspace are recorded, and markdown
+   * links to missing or foreign files are ignored.
+   */
+  private async syncBlobs(
+    input: { ticketId: string; commentId: string | null; workspaceId: string; markdown: string },
+    executor: Executor = this.database
+  ): Promise<void> {
+    const scope = input.commentId
+      ? and(eq(ticketBlobs.ticketId, input.ticketId), eq(ticketBlobs.commentId, input.commentId))
+      : and(eq(ticketBlobs.ticketId, input.ticketId), isNull(ticketBlobs.commentId));
+    await executor.delete(ticketBlobs).where(scope);
+    const blobIds = blobIdsInMarkdown(input.markdown);
+    if (blobIds.length === 0) return;
+    const existing = await executor
+      .select({ id: blobs.id })
+      .from(blobs)
+      .where(and(inArray(blobs.id, blobIds), eq(blobs.workspaceId, input.workspaceId)));
+    if (existing.length === 0) return;
+    await executor.insert(ticketBlobs).values(
+      existing.map((blob) => ({ ticketId: input.ticketId, commentId: input.commentId, blobId: blob.id }))
+    );
+  }
+
   private async boardCounts(boardIds: string[]) {
     const counts = new Map<string, { ticketCount: number; openCount: number }>();
     if (boardIds.length === 0) return counts;
@@ -1379,7 +1465,7 @@ export class TicketService {
     return { id: row.id, boardId: row.boardId, name: row.name, color: row.color, position: row.position };
   }
 
-  private toTicket(row: TicketRow, boardKey: string, assigneeIds: string[] = []): PublicTicket {
+  private toTicket(row: TicketRow, boardKey: string, assigneeIds: string[] = [], commentCount = 0): PublicTicket {
     return {
       id: row.id,
       boardId: row.boardId,
@@ -1395,6 +1481,7 @@ export class TicketService {
       position: row.position,
       statusPosition: row.statusPosition,
       assigneeIds,
+      commentCount,
       createdBy: row.createdBy,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,

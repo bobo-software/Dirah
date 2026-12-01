@@ -39,6 +39,8 @@ import { createAssetRouter, createMediaRouter, createUploadRouter, createWorkspa
 import type { AssetService } from '../services/AssetService';
 import type { MediaUrlService } from '../services/MediaUrlService';
 import type { AssetsMcpService } from '../services/AssetsMcpService';
+import type { TicketsMcpService } from '../services/TicketsMcpService';
+import { createTicketUploadRouter } from './ticketUpload.routes';
 
 export function createApiRouter(
   authService: AuthService,
@@ -56,7 +58,7 @@ export function createApiRouter(
   noteService: NoteService,
   taskListService: TaskListService,
   ticketService: TicketService,
-  media?: { assets: AssetService; urls: MediaUrlService; mcp?: AssetsMcpService }
+  media?: { assets: AssetService; urls: MediaUrlService; mcp?: AssetsMcpService; tickets?: TicketsMcpService }
 ): Router {
   const router = Router();
   router.use('/health', healthRouter);
@@ -66,6 +68,7 @@ export function createApiRouter(
     router.use('/assets', createAssetRouter(media.assets, blobService, media.urls));
     router.use('/media', createMediaRouter(media.assets, blobService, media.urls));
     if (media.mcp) router.use('/uploads', createUploadRouter(media.mcp));
+    if (media.tickets) router.use('/ticket-uploads', createTicketUploadRouter(media.tickets));
   }
   router.use('/workspaces', createWorkspaceRouter(authService, pageService, blobService, memberService, cryptoService, noteService, taskListService, ticketService, mcpTokenService));
   router.use('/pages', createPageRouter(pageService, shareService));

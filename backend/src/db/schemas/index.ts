@@ -15,6 +15,8 @@ export {
   ticketAssignees,
   ticketComments,
   ticketActivity,
+  ticketBlobs,
+  ticketAttachmentIntents,
 } from './tickets';
 export { blobs } from './docs';
 export { assets, assetUploadIntents, type AssetGeneration, type AssetModelInfo } from './assets';

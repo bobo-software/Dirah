@@ -51,6 +51,7 @@ export type Ticket = {
   position: number;
   statusPosition: number;
   assigneeIds: string[];
+  commentCount: number;
   createdBy: string | null;
   createdAt: string;
   updatedAt: string;

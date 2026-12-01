@@ -120,15 +120,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Express
   const notesMcpService = new NotesMcpService(noteService, docsMcpService, {
     appPublicUrl: env.appPublicUrl,
   });
-  const ticketsMcpService = new TicketsMcpService(ticketService, docsMcpService, {
-    appPublicUrl: env.appPublicUrl,
-  });
   const mediaUrlService = new MediaUrlService({
     publicOrigin: env.apiPublicUrl,
     secret: env.media.urlSecret,
     fallbackSecret: env.jwtSecret,
     defaultTtlSeconds: env.media.urlTtlSeconds,
     maxTtlSeconds: env.media.urlMaxTtlSeconds,
+  });
+  const ticketsMcpService = new TicketsMcpService(ticketService, docsMcpService, blobService, db, mediaUrlService, {
+    appPublicUrl: env.appPublicUrl,
+    uploadLinkTtlSeconds: env.media.uploadLinkTtlSeconds,
   });
   const mediaProcessingService = new MediaProcessingService(
     db,
@@ -159,6 +160,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Express
     void mediaProcessingService.resumePending().catch((error) => console.warn('Media processing resume skipped', error));
     // Spent and expired MCP upload links.
     setInterval(() => void assetService.purgeUploadIntents().catch(() => undefined), 3600_000).unref();
+    setInterval(() => void ticketsMcpService.purgeImageUploads().catch(() => undefined), 3600_000).unref();
   }
   const apiPublicUrl = env.apiPublicUrl;
   const mcpOAuthService = new McpOAuthService(db, apiPublicUrl, env.appPublicUrl, mcpTokenService);
@@ -207,7 +209,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Express
       noteService,
       taskListService,
       ticketService,
-      { assets: assetService, urls: mediaUrlService, mcp: assetsMcpService }
+      { assets: assetService, urls: mediaUrlService, mcp: assetsMcpService, tickets: ticketsMcpService }
     )
   );
 

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, eq, notExists } from 'drizzle-orm';
-import { blobs, noteBlobs, notes } from '../db/schemas';
+import { blobs, noteBlobs, notes, ticketBlobs } from '../db/schemas';
 import { HttpError } from '../utils/HttpError';
 import { isValidBlobId } from '../utils/blobRefs';
 import { sniffImageMime } from '../utils/imageType';
@@ -18,8 +18,7 @@ export interface PublicBlob {
   byteSize: number;
 }
 
-const MAX_BLOB_BYTES = 12 * 1024 * 1024;
-
+export const MAX_BLOB_BYTES = 12 * 1024 * 1024;
 export interface BlobStreamInfo {
   meta: PublicBlob;
   storageKey: string;
@@ -92,6 +91,20 @@ export class BlobService {
     }
     const contentHash = crypto.createHash('sha256').update(body).digest('hex');
     return this.write({ userId, workspaceId: note.workspaceId, body, contentHash, mime, noteId: note.id });
+  }
+
+  /**
+   * Stores an image attached to a ticket's description or a reply. Ticket
+   * images are ordinary workspace blobs, linked from markdown; the caller has
+   * already checked that the user may edit the ticket.
+   */
+  async uploadTicketImage(userId: string, workspaceId: string, body: Buffer): Promise<PublicBlob> {
+    this.assertSize(body);
+    const mime = sniffImageMime(body);
+    if (!mime) {
+      throw new HttpError('Only PNG, JPEG, GIF, WebP or HEIC images can be attached', 415, 'UNSUPPORTED_MEDIA_TYPE');
+    }
+    return this.upload(userId, workspaceId, body, mime);
   }
 
   async get(userId: string, blobId: string): Promise<{ meta: PublicBlob; body: Buffer }> {
@@ -252,6 +265,18 @@ export class BlobService {
       await this.auth.requireMember(userId, row.workspaceId);
     } else {
       await this.auth.requireEditor(userId, row.workspaceId);
+    }
+    const [ticketLink] = await this.database
+      .select({ id: ticketBlobs.id })
+      .from(ticketBlobs)
+      .where(eq(ticketBlobs.blobId, blobId))
+      .limit(1);
+    if (ticketLink) {
+      throw new HttpError(
+        'This file is attached to a ticket; remove it from the ticket first',
+        409,
+        'BLOB_IN_USE'
+      );
     }
     try {
       await this.database.delete(blobs).where(eq(blobs.id, blobId));

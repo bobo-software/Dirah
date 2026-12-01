@@ -1,4 +1,5 @@
 import { date, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uuid } from 'drizzle-orm/pg-core';
+import { blobs } from './docs';
 import { users } from './users';
 import { workspaces } from './workspaces';
 
@@ -99,6 +100,58 @@ export const ticketComments = pgTable('ticket_comments', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+/** A file linked from a ticket's description (`comment_id` null) or one of its comments. */
+export const ticketBlobs = pgTable(
+  'ticket_blobs',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    ticketId: uuid('ticket_id')
+      .notNull()
+      .references(() => tickets.id, { onDelete: 'cascade' }),
+    commentId: uuid('comment_id').references(() => ticketComments.id, { onDelete: 'cascade' }),
+    blobId: text('blob_id')
+      .notNull()
+      .references(() => blobs.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    ticketIdx: index('ticket_blobs_ticket_idx').on(table.ticketId),
+    blobIdx: index('ticket_blobs_blob_idx').on(table.blobId),
+  })
+);
+
+/** A single-use link an MCP agent PUTs a ticket image to (create_ticket_image_upload). */
+export const ticketAttachmentIntents = pgTable(
+  'ticket_attachment_intents',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenId: uuid('token_id'),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    ticketId: uuid('ticket_id')
+      .notNull()
+      .references(() => tickets.id, { onDelete: 'cascade' }),
+    /** description, new_comment or comment. */
+    target: text('target').notNull(),
+    commentId: uuid('comment_id').references(() => ticketComments.id, { onDelete: 'cascade' }),
+    filename: text('filename').notNull(),
+    caption: text('caption'),
+    body: text('body'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    blobId: text('blob_id'),
+    resultCommentId: uuid('result_comment_id').references(() => ticketComments.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    expiresIdx: index('ticket_attachment_intents_expires_idx').on(table.expiresAt),
+  })
+);
 
 export const ticketActivity = pgTable('ticket_activity', {
   id: uuid('id').primaryKey().defaultRandom(),
