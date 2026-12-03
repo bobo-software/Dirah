@@ -43,7 +43,7 @@ export function TicketKanbanView({
 
   // A drag cut short by unmounting must not leave polling paused.
   useEffect(() => () => setDragging(boardId, false), [boardId, setDragging]);
-  const canDrag = editable && !isFiltering(filters);
+  const canDrag = editable && !isFiltering({ ...filters, showDone: true });
   const statuses = [...view.statuses]
     .filter((status) => !filters.statusIds.length || filters.statusIds.includes(status.id))
     .sort((a, b) => a.position - b.position);
@@ -97,7 +97,7 @@ export function TicketKanbanView({
           >
             <header className="ticket-kanban-head">
               <span className={`ticket-pill note-type-${status.color}`}>{status.name}</span>
-              <span className="ticket-group-count">{all.length}</span>
+              <span className="ticket-group-count">{cards.length}</span>
             </header>
             <div className="ticket-kanban-cards">
               {cards.map((ticket) => {

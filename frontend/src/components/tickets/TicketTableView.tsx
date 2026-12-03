@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type DragEvent } from 'react';
+import { useEffect, useState, type DragEvent } from 'react';
 import type { PublicMember } from '../../api/members';
 import type { Ticket, TicketBoardView, TicketGroup, TicketPatch, TicketStatus } from '../../api/tickets';
 import { useTicketStore } from '../../stores/StoresIndex';
@@ -6,7 +6,7 @@ import { confirmDelete } from '../layout/confirmDelete';
 import { ColorDot } from '../notes/table/ColorDot';
 import type { SelectColor } from '../notes/table/columnTypes';
 import { AssigneeCell, DueCell, PriorityCell, StatusCell } from './TicketCells';
-import { formatCreated, isFiltering, matchesFilter, partitionDone, type TicketFilters } from './ticketMeta';
+import { formatCreated, isFiltering, matchesFilter, sortDoneLast, type TicketFilters } from './ticketMeta';
 import { Button } from '../buttons/Button';
 
 const ROW_DRAG = 'text/ticket-row';
@@ -49,23 +49,14 @@ export function TicketTableView({
 
   // A drag cut short by unmounting must not leave polling paused.
   useEffect(() => () => setDragging(boardId, false), [boardId, setDragging]);
-  const filtering = isFiltering(filters);
+  // Hiding done is a display choice, not a filter that stops rearranging.
+  const filtering = isFiltering({ ...filters, showDone: true });
   const canDrag = editable && !filtering;
   const groups = [...view.groups]
     .filter((group) => !filters.groupIds.length || filters.groupIds.includes(group.id))
     .sort((a, b) => a.position - b.position);
   const doneIds = new Set(view.statuses.filter((status) => status.category === 'done').map((status) => status.id));
   const statusById = new Map(view.statuses.map((status) => [status.id, status]));
-  const groupById = new Map(view.groups.map((group) => [group.id, group]));
-  const visibleGroupIds = new Set(groups.map((group) => group.id));
-  const { done } = partitionDone(
-    view.tickets.filter((ticket) => visibleGroupIds.has(ticket.groupId) && matchesFilter(ticket, filters, doneIds)),
-    doneIds
-  );
-  // null = follow the filter: a done status in the status filter opens the section.
-  const [doneOpen, setDoneOpen] = useState<boolean | null>(null);
-  const doneExpanded = doneOpen ?? filters.statusIds.some((id) => doneIds.has(id));
-  const doneTableId = useId();
   const rowProps = {
     statuses: view.statuses,
     statusById,
@@ -117,8 +108,12 @@ export function TicketTableView({
     <div className={`ticket-table-wrap${dragId ? ' is-dragging' : ''}`}>
       {groups.map((group) => {
         const all = ticketsIn(group.id);
-        const rows = all.filter((ticket) => !doneIds.has(ticket.statusId) && matchesFilter(ticket, filters, doneIds));
         const openCount = all.filter((ticket) => !doneIds.has(ticket.statusId)).length;
+        const doneCount = all.length - openCount;
+        const rows = sortDoneLast(
+          all.filter((ticket) => matchesFilter(ticket, filters, doneIds)),
+          doneIds
+        );
         const isCollapsed = collapsed.has(group.id);
         return (
           <section
@@ -140,7 +135,7 @@ export function TicketTableView({
             <GroupHeader
               boardId={boardId}
               group={group}
-              count={openCount}
+              count={openCount + (filters.showDone ? doneCount : 0)}
               total={all.length}
               collapsed={isCollapsed}
               editable={editable}
@@ -166,14 +161,15 @@ export function TicketTableView({
                   {rows.map((ticket) => {
                     const isDrop = drop?.targetId === ticket.id;
                     const dropClass = isDrop ? (drop.after ? ' drop-after' : ' drop-before') : '';
+                    const isDone = doneIds.has(ticket.statusId);
                     return (
                       <TicketRow
                         key={ticket.id}
                         {...rowProps}
                         ticket={ticket}
-                        className={`${dragId === ticket.id ? ' dragging' : ''}${dropClass}`}
+                        className={`${isDone ? ' is-done' : ''}${dragId === ticket.id ? ' dragging' : ''}${dropClass}`}
                         drag={
-                          canDrag
+                          canDrag && !isDone
                             ? {
                                 onDragStart: (event) => {
                                   event.dataTransfer.setData(ROW_DRAG, ticket.id);
@@ -226,42 +222,6 @@ export function TicketTableView({
           </section>
         );
       })}
-      {done.length > 0 ? (
-        <section className="ticket-done-section" aria-label="Done tickets">
-          <header className="ticket-group-head ticket-done-head">
-            <Button
-              variant="plain"
-              type="button"
-              className={doneExpanded ? 'ticket-group-caret' : 'ticket-group-caret collapsed'}
-              aria-expanded={doneExpanded}
-              aria-controls={doneTableId}
-              onClick={() => setDoneOpen(!doneExpanded)}
-            >
-              ▾
-            </Button>
-            <h2 className="ticket-group-name">
-              <Button variant="plain" type="button" className="ticket-done-toggle" onClick={() => setDoneOpen(!doneExpanded)}>
-                Done ({done.length})
-              </Button>
-            </h2>
-          </header>
-          {doneExpanded ? (
-            <table className="ticket-table" id={doneTableId}>
-              <tbody>
-                {done.map((ticket) => (
-                  <TicketRow
-                    key={ticket.id}
-                    {...rowProps}
-                    ticket={ticket}
-                    className=" is-done"
-                    groupName={groupById.get(ticket.groupId)?.name}
-                  />
-                ))}
-              </tbody>
-            </table>
-          ) : null}
-        </section>
-      ) : null}
       {editable ? (
         <Button variant="plain"
           type="button"
@@ -291,7 +251,6 @@ function TicketRow({
   editable,
   doneIds,
   className = '',
-  groupName,
   drag,
   onOpen,
   onPatch,
@@ -303,8 +262,6 @@ function TicketRow({
   editable: boolean;
   doneIds: Set<string>;
   className?: string;
-  /** Shown beside the title where rows from several groups are mixed. */
-  groupName?: string;
   drag?: RowDrag;
   onOpen: (ticket: Ticket) => void;
   onPatch: (ticket: Ticket, input: TicketPatch) => void;
@@ -327,7 +284,6 @@ function TicketRow({
       <td className="ticket-col-title">
         <Button variant="plain" type="button" className="ticket-title-button" onClick={() => onOpen(ticket)}>
           <span className="ticket-title-text">{ticket.title}</span>
-          {groupName ? <span className="ticket-done-group">{groupName}</span> : null}
           {ticket.labels.map((label) => (
             <span key={label} className="ticket-label">
               {label}
@@ -396,7 +352,7 @@ function GroupHeader({
 }: {
   boardId: string;
   group: TicketGroup;
-  /** Open tickets, shown in the header. */
+  /** Tickets shown in the group, done included when they are visible. */
   count: number;
   /** Every ticket in the group, done included; all of them move on delete. */
   total: number;

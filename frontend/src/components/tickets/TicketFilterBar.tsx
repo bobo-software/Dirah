@@ -19,7 +19,7 @@ import { Button } from '../buttons/Button';
 
 type FilterOption = { id: string; label: string; color?: string; count: number };
 
-type ListFilter = Exclude<keyof TicketFilters, 'text'>;
+type ListFilter = Exclude<keyof TicketFilters, 'text' | 'showDone'>;
 
 function SearchIcon() {
   return (
@@ -217,6 +217,18 @@ export function TicketFilterBar({
           <FilterChip label="Assignee" options={assignees} selected={filters.assigneeIds} onChange={(ids) => set('assigneeIds', ids)} />
           <FilterChip label="Group" options={groups} selected={filters.groupIds} onChange={(ids) => set('groupIds', ids)} />
           <FilterChip label="Due" options={due} selected={filters.due} onChange={(ids) => set('due', ids as TicketFilters['due'])} />
+          <Button
+            variant="plain"
+            type="button"
+            className={filters.showDone ? 'ticket-filter-chip' : 'ticket-filter-chip on'}
+            aria-pressed={!filters.showDone}
+            aria-label={filters.showDone ? 'Hide done tickets' : 'Show done tickets'}
+            title={filters.showDone ? 'Hide done tickets' : 'Show done tickets'}
+            onClick={() => set('showDone', !filters.showDone)}
+          >
+            <span>Done tickets</span>
+            <span className="ticket-filter-chip-value">{filters.showDone ? 'shown' : 'hidden'}</span>
+          </Button>
         </>
       )}
       {isFiltering(filters) ? (

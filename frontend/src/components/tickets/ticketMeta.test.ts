@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { Ticket } from '../../api/tickets';
-import { NO_FILTERS, matchesFilter, partitionDone } from './ticketMeta';
+import { NO_FILTERS, matchesFilter, sortDoneLast } from './ticketMeta';
 
 const DONE = 'status-done';
 const OPEN = 'status-open';
 const doneIds = new Set([DONE]);
 
-function ticket(id: string, statusId: string, updatedAt: string, title = id): Ticket {
+function ticket(id: string, statusId: string, updatedAt: string, title = id, position = 0): Ticket {
   return {
     id,
     boardId: 'board',
@@ -19,7 +19,7 @@ function ticket(id: string, statusId: string, updatedAt: string, title = id): Ti
     priority: 'none',
     dueDate: null,
     labels: [],
-    position: 0,
+    position,
     statusPosition: 0,
     assigneeIds: [],
     commentCount: 0,
@@ -29,30 +29,36 @@ function ticket(id: string, statusId: string, updatedAt: string, title = id): Ti
   };
 }
 
-describe('partitionDone', () => {
+describe('sortDoneLast', () => {
   const tickets = [
-    ticket('1', OPEN, '2026-10-02T00:00:00.000Z'),
+    ticket('1', OPEN, '2026-10-02T00:00:00.000Z', 'First', 0),
     ticket('2', DONE, '2026-10-03T00:00:00.000Z', 'Ship invites'),
     ticket('3', DONE, '2026-10-05T00:00:00.000Z', 'Fix login'),
-    ticket('4', OPEN, '2026-10-04T00:00:00.000Z'),
+    ticket('4', OPEN, '2026-10-04T00:00:00.000Z', 'Second', 1),
   ];
 
-  it('splits on done statuses and keeps open order', () => {
-    const { open, done } = partitionDone(tickets, doneIds);
-    expect(open.map((item) => item.id)).toEqual(['1', '4']);
-    expect(done.map((item) => item.id).sort()).toEqual(['2', '3']);
+  it('keeps open tickets in board order and puts done tickets at the bottom', () => {
+    expect(sortDoneLast(tickets, doneIds).map((item) => item.id)).toEqual(['1', '4', '3', '2']);
   });
 
   it('puts the most recently updated done ticket first', () => {
-    expect(partitionDone(tickets, doneIds).done.map((item) => item.id)).toEqual(['3', '2']);
+    expect(sortDoneLast(tickets, doneIds).filter((item) => item.statusId === DONE).map((item) => item.id)).toEqual([
+      '3',
+      '2',
+    ]);
+  });
+});
+
+describe('matchesFilter', () => {
+  it('hides done tickets when showDone is off', () => {
+    const filters = { ...NO_FILTERS, showDone: false };
+    expect(matchesFilter(ticket('1', OPEN, '2026-10-02T00:00:00.000Z'), filters, doneIds)).toBe(true);
+    expect(matchesFilter(ticket('2', DONE, '2026-10-03T00:00:00.000Z'), filters, doneIds)).toBe(false);
   });
 
-  it('counts only done tickets that match the filters', () => {
+  it('still applies text to visible tickets', () => {
     const filters = { ...NO_FILTERS, text: 'login' };
-    const { done } = partitionDone(
-      tickets.filter((item) => matchesFilter(item, filters, doneIds)),
-      doneIds
-    );
-    expect(done.map((item) => item.id)).toEqual(['3']);
+    expect(matchesFilter(ticket('3', DONE, '2026-10-05T00:00:00.000Z', 'Fix login'), filters, doneIds)).toBe(true);
+    expect(matchesFilter(ticket('2', DONE, '2026-10-03T00:00:00.000Z', 'Ship invites'), filters, doneIds)).toBe(false);
   });
 });

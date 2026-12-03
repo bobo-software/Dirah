@@ -24,6 +24,7 @@ const FILTER_PARAMS = {
   assigneeIds: 'assignee',
   groupIds: 'group',
   due: 'due',
+  showDone: 'done',
 } as const satisfies Record<keyof TicketFilters, string>;
 
 function listParam<T extends string>(params: URLSearchParams, name: string, allowed?: readonly T[]): T[] {
@@ -39,6 +40,7 @@ function readFilters(params: URLSearchParams): TicketFilters {
     assigneeIds: listParam(params, FILTER_PARAMS.assigneeIds),
     groupIds: listParam(params, FILTER_PARAMS.groupIds),
     due: listParam(params, FILTER_PARAMS.due, DUE_FILTERS),
+    showDone: params.get(FILTER_PARAMS.showDone) !== '0',
   };
 }
 
@@ -98,6 +100,11 @@ export function TicketBoardPage() {
       (current) => {
         const updated = new URLSearchParams(current);
         for (const key of Object.keys(FILTER_PARAMS) as (keyof TicketFilters)[]) {
+          if (key === 'showDone') {
+            if (next.showDone) updated.delete(FILTER_PARAMS.showDone);
+            else updated.set(FILTER_PARAMS.showDone, '0');
+            continue;
+          }
           const value = next[key];
           const text = Array.isArray(value) ? value.join(',') : value;
           if (text) updated.set(FILTER_PARAMS[key], text);

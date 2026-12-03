@@ -115,9 +115,19 @@ export type TicketFilters = {
   assigneeIds: string[];
   groupIds: string[];
   due: DueFilter[];
+  /** Show done tickets in the table/kanban; false hides them. */
+  showDone: boolean;
 };
 
-export const NO_FILTERS: TicketFilters = { text: '', statusIds: [], priorities: [], assigneeIds: [], groupIds: [], due: [] };
+export const NO_FILTERS: TicketFilters = {
+  text: '',
+  statusIds: [],
+  priorities: [],
+  assigneeIds: [],
+  groupIds: [],
+  due: [],
+  showDone: true,
+};
 
 export function isFiltering(filters: TicketFilters): boolean {
   return (
@@ -126,7 +136,8 @@ export function isFiltering(filters: TicketFilters): boolean {
     filters.priorities.length > 0 ||
     filters.assigneeIds.length > 0 ||
     filters.groupIds.length > 0 ||
-    filters.due.length > 0
+    filters.due.length > 0 ||
+    !filters.showDone
   );
 }
 
@@ -147,6 +158,7 @@ function matchesDue(ticket: Ticket, due: DueFilter, done: boolean, today: string
 
 /** `doneIds` are the board's done statuses: done tickets are never overdue or due soon. */
 export function matchesFilter(ticket: Ticket, filters: TicketFilters, doneIds: Set<string>): boolean {
+  if (!filters.showDone && doneIds.has(ticket.statusId)) return false;
   const needle = filters.text.trim().toLowerCase();
   if (
     needle &&
@@ -173,13 +185,17 @@ export function matchesFilter(ticket: Ticket, filters: TicketFilters, doneIds: S
   return true;
 }
 
-/** Splits tickets on the board's done statuses; done comes back most recently updated first. */
-export function partitionDone(tickets: Ticket[], doneIds: Set<string>): { open: Ticket[]; done: Ticket[] } {
-  const open: Ticket[] = [];
-  const done: Ticket[] = [];
-  for (const ticket of tickets) (doneIds.has(ticket.statusId) ? done : open).push(ticket);
-  done.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return { open, done };
+/**
+ * A group's rows: open tickets in board order, then done tickets at the bottom,
+ * most recently updated first.
+ */
+export function sortDoneLast(tickets: Ticket[], doneIds: Set<string>): Ticket[] {
+  return [...tickets].sort((a, b) => {
+    const aDone = doneIds.has(a.statusId);
+    const bDone = doneIds.has(b.statusId);
+    if (aDone !== bDone) return aDone ? 1 : -1;
+    return aDone ? b.updatedAt.localeCompare(a.updatedAt) : a.position - b.position;
+  });
 }
 
 export const BOARD_KEY_RE = /^[A-Z][A-Z0-9]{1,9}$/;
