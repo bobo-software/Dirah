@@ -45,6 +45,8 @@ services:
         # The public address of the web app, for the canonical link and the
         # social preview image in the generated head.
         VITE_SITE_URL: ${APP_PUBLIC_URL:-}
+        VITE_OWLEE_DSN: ${VITE_OWLEE_DSN:-}
+        VITE_OWLEE_ENVIRONMENT: ${VITE_OWLEE_ENVIRONMENT:-production}
     expose:
       - '83'
     depends_on:

@@ -19,10 +19,14 @@ ARG VITE_API_URL
 # The public address of the web app, used for the canonical link and the
 # social preview image in the generated head. Unset keeps those relative.
 ARG VITE_SITE_URL
+ARG VITE_OWLEE_DSN
+ARG VITE_OWLEE_ENVIRONMENT
 
 ENV VITE_PUBLIC_API_URL=$VITE_PUBLIC_API_URL
 ENV VITE_API_URL=$VITE_API_URL
 ENV VITE_SITE_URL=$VITE_SITE_URL
+ENV VITE_OWLEE_DSN=$VITE_OWLEE_DSN
+ENV VITE_OWLEE_ENVIRONMENT=$VITE_OWLEE_ENVIRONMENT
 
 WORKDIR /app/frontend
 
