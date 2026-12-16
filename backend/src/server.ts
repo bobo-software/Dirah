@@ -1,3 +1,4 @@
+import './config/telemetry';
 import http from 'node:http';
 import { createApp } from './app';
 import { env } from './config/env';
